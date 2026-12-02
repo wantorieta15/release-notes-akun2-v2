@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Release Notes From Real Life — entri satu baris Akun 2 (v2, revisi).
+"""Release Notes From Real Life — entri satu baris Akun 2 (v2, revisi fixer).
 
-Revisi struktural penuh dari main.py builder: entri yang sama persis
-(baterai HP penuh pukul 08:00, mati pukul 11:47, penyebab: user,
-tanpa rencana perbaikan) kini dirakit lewat objek ChangelogLine yang
-menyimpan field-field changelog sebagai data, dirender oleh formatter
-terpisah, lalu dilewatkan rangkaian validator independen sebelum
-ditulis. Tidak ada satu baris pun teks entri yang berubah; yang berubah
-hanya cara kode menyusun, memeriksa, dan menulisnya.
+Revisi struktural kedua (fixer): ChangelogLine dipecah menjadi
+ChangelogFields (data saja) + ChangelogRenderer (render saja), dan
+EntryValidator dipecah menjadi LineValidator (check teks) +
+DigestValidator (check SHA-256) dengan fungsi encode_entry terpisah.
+Pipeline main() kini: fields -> renderer -> line validator -> encode
+-> digest validator -> writer. Entri yang sama persis (baterai HP
+penuh pukul 08:00, mati pukul 11:47, penyebab: user, tanpa rencana
+perbaikan) — tidak ada satu baris pun teks entri yang berubah; yang
+berubah hanya cara kode menyusun, memeriksa, dan menulisnya.
 
 Pure stdlib; tanpa network, tanpa secret, tanpa file lain.
 """
@@ -39,18 +41,28 @@ FIELD_SEPARATOR = " "
 VERSION_SUMMARY_JOIN = "— "
 
 
-class ChangelogLine:
-    """Satu baris changelog: data field + aturan render + self-check."""
+class ChangelogFields:
+    """Data-only holder: field changelog + urutannya, tanpa logika render."""
 
     def __init__(self, fields, order):
         self._fields = dict(fields)
         self._order = tuple(order)
 
+    def ordered_items(self):
+        """Pasangan (key, value) sesuai urutan render, bukan urutan dict."""
+        return [(key, self._fields[key]) for key in self._order]
+
+
+class ChangelogRenderer:
+    """Render satu baris changelog dari ChangelogFields."""
+
+    def __init__(self, fields):
+        self._fields = fields
+
     def render(self):
         """Gabungkan field-field sesuai FIELD_ORDER jadi satu baris."""
         rendered = []
-        for key in self._order:
-            value = self._fields[key]
+        for key, value in self._fields.ordered_items():
             if key == "summary":
                 # Em-dash menempel pada summary, bukan pada version.
                 value = VERSION_SUMMARY_JOIN + value
@@ -58,12 +70,11 @@ class ChangelogLine:
         return FIELD_SEPARATOR.join(rendered)
 
 
-class EntryValidator:
-    """Rangkaian pemeriksaan independen; tiap check gagal -> SystemExit."""
+class LineValidator:
+    """Pemeriksaan teks baris entri; tiap check gagal -> ValueError."""
 
-    def __init__(self, expected_chars, expected_sha256):
+    def __init__(self, expected_chars):
         self.expected_chars = expected_chars
-        self.expected_sha256 = expected_sha256
 
     def check_single_line(self, text):
         if "\n" in text or "\r" in text:
@@ -83,21 +94,31 @@ class EntryValidator:
                              % (self.expected_chars, len(text)))
         return text
 
+    def run(self, text):
+        """Jalankan semua check teks secara berurutan."""
+        for check in (self.check_single_line,
+                      self.check_gate_length,
+                      self.check_exact_length):
+            check(text)
+        return text
+
+
+def encode_entry(text):
+    """Encode satu baris + newline jadi blob UTF-8 untuk ditulis."""
+    return (text + NEWLINE).encode("utf-8")
+
+
+class DigestValidator:
+    """Pemeriksaan digest SHA-256 blob terhadap nilai yang diharapkan."""
+
+    def __init__(self, expected_sha256):
+        self.expected_sha256 = expected_sha256
+
     def check_digest(self, blob):
         digest = hashlib.sha256(blob).hexdigest()
         if digest != self.expected_sha256:
             raise ValueError("sha256 mismatch: %s" % digest)
         return digest
-
-    def run(self, text):
-        """Jalankan semua check teks, lalu encode + check digest blob."""
-        for check in (self.check_single_line,
-                      self.check_gate_length,
-                      self.check_exact_length):
-            check(text)
-        blob = (text + NEWLINE).encode("utf-8")
-        digest = self.check_digest(blob)
-        return blob, digest
 
 
 class EntryWriter:
@@ -134,14 +155,16 @@ class EntryWriter:
 
 
 def build_line():
-    line = ChangelogLine(CHANGELOG_FIELDS, FIELD_ORDER)
-    return line.render()
+    fields = ChangelogFields(CHANGELOG_FIELDS, FIELD_ORDER)
+    renderer = ChangelogRenderer(fields)
+    return renderer.render()
 
 
 def main(argv=None):
     text = build_line()
-    validator = EntryValidator(EXPECTED_CHARS, EXPECTED_SHA256)
-    blob, digest = validator.run(text)
+    LineValidator(EXPECTED_CHARS).run(text)
+    blob = encode_entry(text)
+    digest = DigestValidator(EXPECTED_SHA256).check_digest(blob)
     writer = EntryWriter()
     path = writer.write(blob)
     size = writer.verify_on_disk(path, EXPECTED_SHA256)
